@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -188,11 +190,10 @@ func rippleRunnerMemory(t *testing.T) (active int) {
 	return active
 }
 
-func rippleRunnerRequest(t *testing.T, r *Runner, prompt string, count int) Request {
+func rippleRunnerRequest(t *testing.T, r *Runner, prompt string, count int) request {
 	t.Helper()
-	request := Request{
+	request := request{
 		CompletionRequest: CompletionRequest{Prompt: prompt, Options: api.Options{NumPredict: count}},
-		Pipeline:          r.TextGenerationPipeline,
 		SamplerOpts: sample.Options{
 			Temperature: 0, RepeatLastN: 8, RepeatPenalty: 1.1,
 			Seed: 1, UseSeed: true, Logprobs: true, TopLogprobs: 3,
@@ -208,16 +209,52 @@ func rippleRunnerRequest(t *testing.T, r *Runner, prompt string, count int) Requ
 	return request
 }
 
+// Exercise generation and prefix restoration without host-pressure eviction;
+// these fixtures require their saved history to remain available between requests.
+func runRippleScheduledRequest(r *Runner, request request) error {
+	slot := &batchSlot{cache: r.cache, speculation: r.spec, targets: r.cache.caches}
+	if r.spec != nil {
+		slot.targets = r.spec.targets
+	}
+	s := &batchScheduler{r: r, slots: []*batchSlot{slot}}
+	if err := r.onMLX(request.Ctx, func() error {
+		mlx.Scoped(func() { s.admitGeneration(request, s.selectSlot(request)) })
+		return nil
+	}); err != nil {
+		return err
+	}
+	var result error
+	for slot.request != nil {
+		if err := r.onMLX(context.Background(), func() error {
+			mlx.Scoped(func() {
+				active := slot.request
+				s.step()
+				for _, response := range active.responses {
+					if response.Error != nil {
+						result = *response.Error
+					}
+				}
+			})
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if request.Ctx.Err() != nil {
+		return request.Ctx.Err()
+	}
+	return result
+}
+
 func runRippleRunnerRequest(t *testing.T, r *Runner, prompt string) (string, []llm.Logprob, int) {
 	t.Helper()
 	request := rippleRunnerRequest(t, r, prompt, 4)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	request.Ctx = ctx
-	if err := r.runRequest(request); err != nil {
+	if err := runRippleScheduledRequest(r, request); err != nil {
 		t.Fatal(err)
 	}
-	close(request.Responses)
 	var text strings.Builder
 	var logprobs []llm.Logprob
 	var final *CompletionResponse
@@ -270,6 +307,18 @@ func TestRippleRunnerLoadClose(t *testing.T) {
 
 func TestRippleRunnerRequests(t *testing.T) {
 	name := writeRippleRunnerModel(t)
+	// MLX can reuse oversized buffers for the same KV arrays and snapshots.
+	// ActiveMemory counts their full capacity, even after ClearCache, so
+	// disable allocator reuse while comparing requests.
+	var cacheLimit uint
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		cacheLimit = mlx.SetCacheLimit(0)
+		mlx.ClearCache()
+	})
+	t.Cleanup(func() {
+		mlxtest.Run(t, func(t *mlxtest.T) { mlx.SetCacheLimit(cacheLimit) })
+	})
+
 	cold, reused := loadRippleRunner(t, name), loadRippleRunner(t, name)
 	const prompt = "ihgfedcba"
 	wantText, wantLogprobs, cached := runRippleRunnerRequest(t, cold, prompt)
@@ -287,15 +336,13 @@ func TestRippleRunnerRequests(t *testing.T) {
 		t.Fatalf("repeat reused %d tokens, want a nonempty prefix with a decode seed", cached)
 	}
 	baseline := rippleRunnerMemory(t)
-	// Settled allocator readings can vary by a few small buffers between requests.
-	const memorySlack = 256
-	for range 16 {
+	for i := range 16 {
 		gotText, gotLogprobs, gotCached := runRippleRunnerRequest(t, reused, prompt)
 		if gotCached != cached || gotText != wantText || !reflect.DeepEqual(gotLogprobs, wantLogprobs) {
 			t.Fatal("identical cache-hit schedule changed the response")
 		}
-		if got := rippleRunnerMemory(t); got > baseline+memorySlack {
-			t.Fatalf("repeated request retained %d bytes above warmed baseline %d", got-baseline, baseline)
+		if got := rippleRunnerMemory(t); got > baseline {
+			t.Fatalf("repeated request %d retained %d bytes above warmed baseline %d", i+1, got-baseline, baseline)
 		}
 	}
 
@@ -313,8 +360,7 @@ func TestRippleRunnerRequests(t *testing.T) {
 		}
 		responses <- received
 	}()
-	err := reused.runRequest(request)
-	close(request.Responses)
+	err := runRippleScheduledRequest(reused, request)
 	received := <-responses
 	if !errors.Is(err, context.Canceled) || len(received) == 0 || received[0].Content == "" {
 		t.Fatalf("cancel after real output: err=%v responses=%+v", err, received)
@@ -329,7 +375,7 @@ func TestRippleRunnerRequests(t *testing.T) {
 	runRippleRunnerRequest(t, reused, prompt)
 	baseline = rippleRunnerMemory(t)
 	runRippleRunnerRequest(t, reused, prompt)
-	if got := rippleRunnerMemory(t); got > baseline+memorySlack {
+	if got := rippleRunnerMemory(t); got > baseline {
 		t.Fatalf("post-cancellation request retained %d bytes", got-baseline)
 	}
 }
@@ -454,7 +500,7 @@ type rippleDFlash2Observer struct {
 	selections int
 }
 
-func (d *rippleDFlash2Observer) Forward(b *batch.Batch, targets, drafts []cache.Cache) (*mlx.Array, *mlx.Array) {
+func (d *rippleDFlash2Observer) Forward(b *batch.Batch, targets, drafts []cache.Layer) (*mlx.Array, *mlx.Array) {
 	call := rippleDraftForward{offset: int(b.SeqOffsets[0])}
 	if b.Hidden != nil {
 		call.contextRows, call.featureWidth = b.Hidden.Dim(1), b.Hidden.Dim(2)
@@ -519,6 +565,19 @@ type rippleDFlash2Response struct {
 	forwards []rippleDraftForward
 }
 
+// A new prefix length can trigger native kernel compilation partway through
+// the test. Under -race on macOS this can exceed the usual deadlock guard.
+func rippleDFlash2Timeout() time.Duration {
+	if build, ok := debug.ReadBuildInfo(); ok && runtime.GOOS == "darwin" {
+		for _, setting := range build.Settings {
+			if setting.Key == "-race" {
+				return 2 * time.Minute
+			}
+		}
+	}
+	return 30 * time.Second
+}
+
 func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) rippleDFlash2Response {
 	t.Helper()
 	d := r.spec.draft.(*rippleDFlash2Observer)
@@ -526,13 +585,12 @@ func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) 
 	request := rippleRunnerRequest(t, r, prompt, count)
 	// The shared helper requests logprobs, which would silently park drafting.
 	request.SamplerOpts.Logprobs, request.SamplerOpts.TopLogprobs = false, 0
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), rippleDFlash2Timeout())
 	defer cancel()
 	request.Ctx = ctx
-	if err := r.runRequest(request); err != nil {
+	if err := runRippleScheduledRequest(r, request); err != nil {
 		t.Fatal(err)
 	}
-	close(request.Responses)
 	var text strings.Builder
 	var final *CompletionResponse
 	for response := range request.Responses {
@@ -659,8 +717,7 @@ func TestRippleRunnerDFlash2(t *testing.T) {
 			}
 			responses <- received
 		}()
-		err := r.runRequest(request)
-		close(request.Responses)
+		err := runRippleScheduledRequest(r, request)
 		received := <-responses
 		if !errors.Is(err, context.Canceled) || len(received) == 0 || received[0].Content == "" || d.selections == 0 {
 			t.Fatalf("cancel after real speculative output: err=%v responses=%+v selections=%d", err, received, d.selections)
